@@ -79,6 +79,17 @@ export default function Dashboard() {
   const [moverMode, setMoverMode] = useState<"Gainers" | "Losers">("Gainers");
   const [sectorFilter, setSectorFilter] = useState("All sectors");
   const [watchlist, setWatchlist] = useState(["RELIANCE", "HDFCBANK", "INFY", "TCS"]);
+  const [watchlistReady, setWatchlistReady] = useState(false);
+  useEffect(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem("finvex-watchlist") ?? "null");
+      if (Array.isArray(saved)) setWatchlist(saved.filter((symbol: unknown) => typeof symbol === "string" && stocks.some(stock => stock.symbol === symbol)));
+    } catch {}
+    setWatchlistReady(true);
+  }, []);
+  useEffect(() => {
+    if (watchlistReady) try { localStorage.setItem("finvex-watchlist", JSON.stringify(watchlist)); } catch {}
+  }, [watchlist, watchlistReady]);
   const [showAll, setShowAll] = useState(false);
   const [mobileNav, setMobileNav] = useState(false);
   const [marketData, setMarketData] = useState<Record<string, { price: string; change: string; positive: boolean; date: string }>>({});
@@ -90,7 +101,7 @@ export default function Dashboard() {
   useEffect(() => {
     let cancelled = false;
     async function loadMarketData() {
-      const results = await Promise.all(stocks.map(async (stock) => {
+      const loadStock = async (stock: Stock) => {
         try {
           const response = await fetch(`/api/market/ohlcv/${stock.symbol}`, { cache: "no-store" });
           const payload = await response.json();
@@ -114,7 +125,13 @@ export default function Dashboard() {
         } catch (error) {
           return { symbol: stock.symbol, error: error instanceof Error ? error.message : "Unknown data error" };
         }
-      }));
+      };
+      const results: Awaited<ReturnType<typeof loadStock>>[] = [];
+      // Bound concurrency to avoid a burst of 50 upstream requests.
+      for (let i = 0; i < stocks.length && !cancelled; i += 8) {
+        results.push(...await Promise.all(stocks.slice(i, i + 8).map(loadStock)));
+      }
+      if (cancelled) return;
 
       let breadth: typeof marketBreadth = null;
       let breadthMessage = "";
@@ -151,7 +168,9 @@ export default function Dashboard() {
     (active !== "Watchlist" || watchlist.includes(stock.symbol)) &&
     (sectorFilter === "All sectors" || stock.sector === sectorFilter)
   ), [marketData, search, active, watchlist, sectorFilter]);
-  const moverStocks = liveStocks.filter(stock => moverMode === "Gainers" ? stock.positive : !stock.positive).slice(0, 4);
+  const moverStocks = liveStocks.filter(stock => moverMode === "Gainers" ? parseFloat(stock.change) > 0 : parseFloat(stock.change) < 0).sort((a, b) => moverMode === "Gainers" ? parseFloat(b.change) - parseFloat(a.change) : parseFloat(a.change) - parseFloat(b.change)).slice(0, 4);
+  const quoteDates = [...new Set(liveStocks.map(stock => stock.date))].sort();
+  const dateLabel = quoteDates.length === 1 ? quoteDates[0] : quoteDates.length > 1 ? "Mixed trading dates" : "Unavailable";
   const visible = showAll ? filtered : filtered.slice(0, 5);
   const heatmapItems = useMemo(() => {
     const items = nifty50Weights.map(item => ({
@@ -186,7 +205,7 @@ export default function Dashboard() {
   const heatmapRects = splitHeatmap(heatmapItems, 0, 0, 100, 100);
   function heatColor(change?: string, positive?: boolean) {
     if (change === undefined || positive === undefined) return "#374151";
-    return positive ? "#55C98A" : "#E5394F";
+    return parseFloat(change) === 0 ? "#64748b" : positive ? "#55C98A" : "#E5394F";
   }
 
 
@@ -212,22 +231,22 @@ export default function Dashboard() {
         <section className="panel heatmap-panel">
           <div className="panel-head heatmap-heading">
             <div><div className="panel-kicker">NIFTY 50 · MARKET MAP</div><h2>Market heatmap</h2><p>Box size reflects relative NIFTY 50 index weight · daily change versus previous close</p></div>
-            <div className="heatmap-legend"><span><i className="legend-up" /> Gainers</span><span><i className="legend-down" /> Losers</span><span><i className="legend-na" /> Unavailable</span></div>
+            <div className="heatmap-legend"><span><i className="legend-up" /> Gainers</span><span><i className="legend-down" /> Losers</span><span><i style={{background:"#64748b"}} /> Unchanged</span><span><i className="legend-na" /> Unavailable</span></div>
           </div>
           <div className="heatmap-canvas">
             {heatmapRects.map(({ item, x, y, w, h }) => {
               const quote = item.quote;
               const area = w * h;
-              const compact = area < 5;
+              const compact = area < 110;
               return <div key={item.symbol} className={`heatmap-tile ${compact ? "compact" : ""}`}
-                style={{ left: `${x}%`, top: `${y}%`, width: `${w}%`, height: `${h}%`, background: heatColor(quote?.change, quote?.positive) }}
+                style={{ left: `${x}%`, top: `${y}%`, width: `${w}%`, height: `${h}%`, background: heatColor(quote?.change, quote?.positive), color: quote && parseFloat(quote.change) > 0 ? "#09271a" : "#fff" }}
                 title={`${item.stock?.company ?? item.symbol} · ${quote ? quote.change : "Price unavailable"} · NIFTY 50 index weight source: NSE Indices, 30 Oct 2026` }>
                 <b>{item.symbol}</b>
                 {!compact && <span>{quote?.change ?? "Unavailable"}</span>}
               </div>;
             })}
           </div>
-          <div className="heatmap-foot"><span>Weight source: NSE Indices · NIFTY 50 constituents · 30 Oct 2026</span><span>Price source: TejHQ · EOD</span></div>
+          <div className="heatmap-foot"><span>Weight source: NSE Indices · NIFTY 50 constituents · 30 Oct 2026</span><span>Price source: TejHQ · EOD · {dateLabel}</span></div>
         </section>
 
         <section className="index-grid">
@@ -245,11 +264,11 @@ export default function Dashboard() {
 
         <section className="primary-grid">
           <article className="panel chart-panel"><div className="panel-head"><div><div className="panel-kicker">INDEX PERFORMANCE</div><h2>NIFTY 50</h2><p>Official index feed not configured</p></div></div><div className="data-empty"><div className="data-empty-icon"><ChartNoAxesCombined size={22} /></div><b>NIFTY 50 chart unavailable</b><span>Finvex is not displaying an invented index value or chart. Historical index data will appear here once a source with suitable display rights is configured.</span></div></article>
-          <article className="panel movers"><div className="panel-head"><div><div className="panel-kicker">MARKET PULSE</div><h2>Top movers</h2><p>Selected stocks · Latest daily close</p></div><button className="text-btn" onClick={() => setActive("Markets")}>View all →</button></div><div className="mover-tabs"><button className={moverMode === "Gainers" ? "chosen" : ""} onClick={() => setMoverMode("Gainers")}>Gainers</button><button className={moverMode === "Losers" ? "chosen" : ""} onClick={() => setMoverMode("Losers")}>Losers</button></div>{moverStocks.map(stock => <div className="mover-row" key={stock.symbol}><div className="stock-logo">{stock.symbol.slice(0, 1)}</div><div className="mover-name"><b>{stock.symbol}</b><small>{stock.sector}</small></div><div className="mover-quote"><b>₹{stock.price}</b><small className={stock.positive ? "up" : "down"}>{stock.change}</small></div></div>)}</article>
+          <article className="panel movers"><div className="panel-head"><div><div className="panel-kicker">MARKET PULSE</div><h2>Top movers</h2><p>NIFTY 50 · {dateLabel}</p></div><button className="text-btn" onClick={() => setActive("Markets")}>View all →</button></div><div className="mover-tabs"><button className={moverMode === "Gainers" ? "chosen" : ""} onClick={() => setMoverMode("Gainers")}>Gainers</button><button className={moverMode === "Losers" ? "chosen" : ""} onClick={() => setMoverMode("Losers")}>Losers</button></div>{moverStocks.map(stock => <div className="mover-row" key={stock.symbol}><div className="stock-logo">{stock.symbol.slice(0, 1)}</div><div className="mover-name"><b>{stock.symbol}</b><small>{stock.sector}</small></div><div className="mover-quote"><b>₹{stock.price}</b><small className={stock.positive ? "up" : "down"}>{stock.change}</small></div></div>)}</article>
         </section>
 
         <section className="lower-grid">
-          <article className="panel watch-panel"><div className="panel-head"><div><div className="panel-kicker">YOUR TRACKING</div><h2>Market watchlist</h2><p>Latest available NSE daily closing prices.</p></div><button className="add-btn" onClick={() => setShowAll(value => !value)}>{showAll ? "Show fewer" : "Browse all stocks"}</button></div><div className="table-tools"><div className="search-box"><Search size={15} /><input value={search} onChange={event => setSearch(event.target.value)} placeholder="Search stocks..." /></div><select className="filter-btn" aria-label="Filter by sector" value={sectorFilter} onChange={event => setSectorFilter(event.target.value)}><option>All sectors</option>{Array.from(new Set(stocks.map(stock => stock.sector))).map(sector => <option key={sector}>{sector}</option>)}</select></div><div className="table-scroll"><table><thead><tr><th>COMPANY</th><th>SECTOR</th><th className="align-right">LAST PRICE</th><th className="align-right">CHANGE</th><th /></tr></thead><tbody>{visible.map(stock => <tr key={stock.symbol}><td><div className="company-cell"><div className="stock-logo">{stock.symbol.slice(0, 1)}</div><span><b>{stock.symbol}</b><small>{stock.company}</small></span></div></td><td><span className="sector-tag">{stock.sector}</span></td><td className="align-right mono">{stock.price ? `₹${stock.price}` : "—"}</td><td className={`align-right mono ${stock.positive === undefined ? "" : stock.positive ? "up" : "down"}`}>{stock.change ?? "Unavailable"}</td><td className="align-right"><button className={`star-btn ${watchlist.includes(stock.symbol) ? "starred" : ""}`} onClick={() => toggleWatch(stock.symbol)} aria-label={watchlist.includes(stock.symbol) ? "Remove from watchlist" : "Add to watchlist"}><Star size={15} fill={watchlist.includes(stock.symbol) ? "currentColor" : "none"} /></button></td></tr>)}</tbody></table>{visible.length === 0 && <div className="empty">No stocks match your search.</div>}</div><div className="table-foot"><span>{active === "Watchlist" ? "Your watchlist" : "Showing"} {visible.length} of {filtered.length} companies · {dataLoading ? "Loading prices…" : "TejHQ daily close"}</span><button onClick={() => setShowAll(value => !value)}>{showAll ? "Show less" : "View all stocks"} →</button></div></article>
+          <article className="panel watch-panel"><div className="panel-head"><div><div className="panel-kicker">YOUR TRACKING</div><h2>Market watchlist</h2><p>Latest available NSE daily closing prices · {dateLabel}</p></div><button className="add-btn" onClick={() => setShowAll(value => !value)}>{showAll ? "Show fewer" : "Browse all stocks"}</button></div><div className="table-tools"><div className="search-box"><Search size={15} /><input value={search} onChange={event => setSearch(event.target.value)} placeholder="Search stocks..." /></div><select className="filter-btn" aria-label="Filter by sector" value={sectorFilter} onChange={event => setSectorFilter(event.target.value)}><option>All sectors</option>{Array.from(new Set(stocks.map(stock => stock.sector))).map(sector => <option key={sector}>{sector}</option>)}</select></div><div className="table-scroll"><table><thead><tr><th>COMPANY</th><th>SECTOR</th><th className="align-right">LAST PRICE</th><th className="align-right">CHANGE</th><th /></tr></thead><tbody>{visible.map(stock => <tr key={stock.symbol}><td><div className="company-cell"><div className="stock-logo">{stock.symbol.slice(0, 1)}</div><span><b>{stock.symbol}</b><small>{stock.company}</small></span></div></td><td><span className="sector-tag">{stock.sector}</span></td><td className="align-right mono">{stock.price ? `₹${stock.price}` : "—"}</td><td className={`align-right mono ${stock.positive === undefined ? "" : stock.positive ? "up" : "down"}`}>{stock.change ?? "Unavailable"}</td><td className="align-right"><button className={`star-btn ${watchlist.includes(stock.symbol) ? "starred" : ""}`} onClick={() => toggleWatch(stock.symbol)} aria-label={watchlist.includes(stock.symbol) ? "Remove from watchlist" : "Add to watchlist"}><Star size={15} fill={watchlist.includes(stock.symbol) ? "currentColor" : "none"} /></button></td></tr>)}</tbody></table>{visible.length === 0 && <div className="empty">No stocks match your search.</div>}</div><div className="table-foot"><span>{active === "Watchlist" ? "Your watchlist" : "Showing"} {visible.length} of {filtered.length} companies · {dataLoading ? "Loading prices…" : "TejHQ daily close"}</span><button onClick={() => setShowAll(value => !value)}>{showAll ? "Show less" : "View all stocks"} →</button></div></article>
           <article className="panel sectors"><div className="panel-head"><div><div className="panel-kicker">SECTOR MONITOR</div><h2>Sector performance</h2><p>Waiting for verified sector-level data</p></div></div><div className="data-empty sector-empty"><div className="data-empty-icon"><Globe2 size={22} /></div><b>Sector returns unavailable</b><span>Sector performance will be calculated from verified constituent prices. No sample returns are shown.</span></div></article>
         </section>
 
