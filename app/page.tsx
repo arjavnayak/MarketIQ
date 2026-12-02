@@ -126,11 +126,7 @@ export default function Dashboard() {
           return { symbol: stock.symbol, error: error instanceof Error ? error.message : "Unknown data error" };
         }
       };
-      const results: Awaited<ReturnType<typeof loadStock>>[] = [];
-      // Bound concurrency to avoid a burst of 50 upstream requests.
-      for (let i = 0; i < stocks.length && !cancelled; i += 8) {
-        results.push(...await Promise.all(stocks.slice(i, i + 8).map(loadStock)));
-      }
+      const results = await Promise.all(stocks.map(loadStock));
       if (cancelled) return;
 
       let breadth: typeof marketBreadth = null;
